@@ -1,26 +1,8 @@
-FROM debian:wheezy
+FROM php:8.3-apache
 
-MAINTAINER Arulraj Venni <me@arulraj.net>
+ENV APACHE_DOCUMENT_ROOT=/var/www
 
-# Install Apache, PHP5 and speedtest mini zip
-RUN apt-get update -qq \
-  && apt-get install -y wget unzip apache2 php5 php5-mysql php5-gd php5-mcrypt \
-  && wget http://c.speedtest.net/mini/mini.zip -O /tmp/mini.zip \
-  && mkdir -p /var/www/mini \
-  && unzip /tmp/mini.zip -d /var/www/ \
-  && cd /var/www/mini \
-  && mv index-php.html index.html \
-  && mv * ../ \
-  && echo "ServerName localhost" | tee /etc/apache2/conf.d/fqdn \
-  && apt-get clean autoclean \
-  && apt-get autoremove -y \
-  && rm -rf /var/lib/{apt,dpkg,cache,log}/* /tmp/* /var/tmp/*
+RUN sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/sites-available/*.conf \
+  && sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/apache2.conf /etc/apache2/conf-available/*.conf
 
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
-ENTRYPOINT ["/entrypoint.sh"]
-
-# Ports
-EXPOSE 80
-
-CMD [ "speedtest-server" ]
+COPY mini/ /var/www/

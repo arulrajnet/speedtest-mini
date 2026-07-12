@@ -1,8 +1,13 @@
-speedtest:
-  build: .
-  ports:
-    - 80:80
-  hostname: speedtestmini
-  dns:
-    - 8.8.8.8
-    - 9.9.9.9
+
+services:
+  speedtest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: arulrajnet/speedtest-mini:latest
+    ports:
+      - 58080:80
+    hostname: speedtestmini
+    dns:
+      - 8.8.8.8
+      - 9.9.9.9
