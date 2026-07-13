@@ -1,0 +1,240 @@
+name: Docker Multi-Arch Build and Publish
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    tags:
+      - '*'
+  release:
+    types: [created, published]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: ${{ vars.DOCKER_IMAGE || 'arulrajnet/speedtest-mini' }}
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Decide push eligibility
+        id: push_gate
+        run: |
+          set -euo pipefail
+          should_push=false
+
+          if [[ -n "${{ secrets.DOCKERHUB_USERNAME }}" && -n "${{ secrets.DOCKERHUB_TOKEN }}" ]]; then
+            should_push=true
+          fi
+
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ github.event.pull_request.head.repo.fork || false }}" == "true" ]]; then
+            should_push=false
+          fi
+
+          echo "push=$should_push" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.push_gate.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Resolve Docker tags
+        id: tags
+        run: |
+          set -euo pipefail
+
+          image="${IMAGE_NAME}"
+          event_name="${{ github.event_name }}"
+
+          if [[ "$event_name" == "pull_request" ]]; then
+            pr_tag="pr-${{ github.event.pull_request.number }}"
+            {
+              echo "tag_list=$pr_tag"
+              echo "tag_latest=$pr_tag"
+              echo "tags_multiline<<EOF"
+              echo "${image}:${pr_tag}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          raw_tag="${GITHUB_REF_NAME}"
+          if [[ "$event_name" == "release" ]]; then
+            raw_tag="${{ github.event.release.tag_name }}"
+          fi
+
+          version_tag="${raw_tag#v}"
+          tags=("$version_tag")
+
+          # Stable semver releases get movable aliases (major.minor, major, latest).
+          if [[ "$version_tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            tags+=("${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            tags+=("${BASH_REMATCH[1]}")
+            tags+=("latest")
+          fi
+
+          {
+            echo "tag_list=$(IFS=,; echo "${tags[*]}")"
+            echo "tag_latest=${tags[0]}"
+            echo "tags_multiline<<EOF"
+            for t in "${tags[@]}"; do
+              echo "${image}:${t}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and optionally push multi-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.push_gate.outputs.push == 'true' }}
+          tags: ${{ steps.tags.outputs.tags_multiline }}
+
+      - name: Comment PR with build result
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          JOB_STATUS: ${{ job.status }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          PR_TAG: pr-${{ github.event.pull_request.number }}
+          PUSH_ENABLED: ${{ steps.push_gate.outputs.push }}
+        with:
+          script: |
+            const isSuccess = process.env.JOB_STATUS === 'success';
+            const icon = isSuccess ? '✅' : '❌';
+            const action = isSuccess ? 'succeeded' : 'failed';
+            const pushState = process.env.PUSH_ENABLED === 'true'
+              ? 'Image push enabled.'
+              : 'Image push disabled (missing credentials or fork PR).';
+
+            const body = [
+              `${icon} Docker multi-arch build ${action}.`,
+              '',
+              `Image: ${process.env.IMAGE_NAME}:${process.env.PR_TAG}`,
+              pushState
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+      - name: Build release instructions
+        id: release_notes
+        if: |
+          success() &&
+          steps.push_gate.outputs.push == 'true' &&
+          (startsWith(github.ref, 'refs/tags/') || github.event_name == 'release')
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a tags <<< "${{ steps.tags.outputs.tag_list }}"
+
+          {
+            echo 'body<<EOF'
+            echo '## Docker Image'
+            echo ''
+            echo 'Pull and run commands:'
+            echo ''
+            for t in "${tags[@]}"; do
+              echo "- ${IMAGE_NAME}:${t}"
+            done
+            echo ''
+            echo '```bash'
+            for t in "${tags[@]}"; do
+              echo "docker pull ${IMAGE_NAME}:${t}"
+            done
+            echo "docker run -d -p 80:80 --name speedtest ${IMAGE_NAME}:${{ steps.tags.outputs.tag_latest }}"
+            echo '```'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update or create release description
+        if: |
+          success() &&
+          steps.push_gate.outputs.push == 'true' &&
+          (startsWith(github.ref, 'refs/tags/') || github.event_name == 'release')
+        uses: actions/github-script@v7
+        env:
+          NOTES: ${{ steps.release_notes.outputs.body }}
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const notes = process.env.NOTES || '';
+
+            if (context.eventName === 'release') {
+              const release = context.payload.release;
+              const existing = release.body || '';
+              const marker = '## Docker Image';
+              const nextBody = existing.includes(marker)
+                ? existing.replace(new RegExp(`${marker}[\\s\\S]*$`), notes)
+                : [existing, notes].filter(Boolean).join('\n\n');
+
+              await github.rest.repos.updateRelease({
+                owner,
+                repo,
+                release_id: release.id,
+                body: nextBody
+              });
+              return;
+            }
+
+            const tag = context.ref.replace('refs/tags/', '');
+            let release;
+            try {
+              const res = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              release = res.data;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            if (!release) {
+              const created = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: tag,
+                body: notes,
+                draft: false,
+                prerelease: false,
+                generate_release_notes: true
+              });
+              release = created.data;
+            } else {
+              const existing = release.body || '';
+              const marker = '## Docker Image';
+              const nextBody = existing.includes(marker)
+                ? existing.replace(new RegExp(`${marker}[\\s\\S]*$`), notes)
+                : [existing, notes].filter(Boolean).join('\n\n');
+
+              await github.rest.repos.updateRelease({
+                owner,
+                repo,
+                release_id: release.id,
+                body: nextBody
+              });
+            }
